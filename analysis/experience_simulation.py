@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import pandas as pd
+from utils.atomic_json import atomic_write_json
 
 
 def empty_experience_log() -> List[Dict]:
@@ -80,23 +81,19 @@ def record_optimizer_assignments(
     clients_by_id: Dict[str, Dict],
     date_str: str,
 ) -> List[Dict]:
-    updated_log = experience_log
+    ma_map, school_map = _experience_maps_from_log(experience_log)
     for pair in assigned_pairs:
         client = clients_by_id.get(pair["klient"])
         if client is None:
             continue
-        school = client.get("schule") or {}
-        school_id = school.get("id")
+        school_id = (client.get("schule") or {}).get("id")
         if school_id is None:
             continue
-        updated_log = record_assignment(
-            updated_log,
-            pair["ma"],
-            pair["klient"],
-            school_id,
-            date_str,
-        )
-    return updated_log
+        for mapping, target in ((ma_map, pair["klient"]), (school_map, school_id)):
+            dates = mapping.setdefault(pair["ma"], {}).setdefault(target, [])
+            if date_str not in dates:
+                dates.append(date_str)
+    return _log_from_maps(ma_map, school_map)
 
 
 def experience_logs_path(output_dir: str, run_id: str) -> str:
@@ -106,12 +103,7 @@ def experience_logs_path(output_dir: str, run_id: str) -> str:
 def save_variant_experience_logs(
     output_dir: str, run_id: str, variant_logs: Dict[str, List[Dict]]
 ) -> None:
-    os.makedirs(output_dir, exist_ok=True)
-    path = experience_logs_path(output_dir, run_id)
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(variant_logs, f, indent=2)
-    os.replace(tmp_path, path)
+    atomic_write_json(experience_logs_path(output_dir, run_id), variant_logs)
 
 
 def load_variant_experience_logs(
@@ -172,15 +164,15 @@ def initialize_variant_experience_logs(
     weight_names: List[str],
     clients_by_id: Dict[str, Dict],
 ) -> Dict[str, List[Dict]]:
-    loaded = load_variant_experience_logs(output_dir, run_id, weight_names)
-    if loaded is not None:
-        return loaded
-
+    # CSV results are durable before checkpoint files. Reconstruct them even
+    # when an older checkpoint exists, so interrupted saves cannot lose history.
+    has_csv = any((Path(output_dir) / f"client_day_log_{run_id}_{name}.csv").exists()
+                  for name in weight_names)
+    if not has_csv:
+        loaded = load_variant_experience_logs(output_dir, run_id, weight_names)
+        return loaded if loaded is not None else {name: [] for name in weight_names}
     rebuilt = rebuild_variant_experience_logs_from_csv(
         output_dir, run_id, weight_names, clients_by_id
     )
-    if any(rebuilt[weight_name] for weight_name in weight_names):
-        save_variant_experience_logs(output_dir, run_id, rebuilt)
-        return rebuilt
-
-    return {weight_name: empty_experience_log() for weight_name in weight_names}
+    save_variant_experience_logs(output_dir, run_id, rebuilt)
+    return rebuilt

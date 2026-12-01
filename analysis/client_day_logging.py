@@ -57,15 +57,19 @@ def build_client_day_log_rows(
     assigned_pairs, unassigned_client_ids = optimizer.get_solution_assignments()
     assignment_by_client = {pair["klient"]: pair["ma"] for pair in assigned_pairs}
     unassigned_client_ids = set(unassigned_client_ids)
+    eligible_by_client = [[] for _ in range(len(clients_df))]
+    for emp_pos, client_pos in optimizer.assignments:
+        eligible_by_client[client_pos].append(emp_pos)
 
     rows = []
     for client_pos in range(len(clients_df)):
         client = clients_df.iloc[client_pos]
         client_id = client["id"]
         school_id = client.get("school")
-        eligible_indices, eligible_distances = _eligible_employee_indices(
-            clients_df, mas_df, client_pos
-        )
+        eligible_indices = eligible_by_client[client_pos]
+        eligible_distances = [
+            optimizer._travel_times[emp_pos][school_id] for emp_pos in eligible_indices
+        ]
         assigned_ma_id = assignment_by_client.get(client_id)
         assigned_ma_pos = _employee_pos_for_id(mas_df, assigned_ma_id)
 

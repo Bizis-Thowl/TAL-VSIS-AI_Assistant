@@ -139,6 +139,8 @@ def get_ma_availability(ma):
         return (start_as_float, end_as_float)
 
 def prepare_distances(distances, ma_id, global_schools_mapping: Dict):
+    if isinstance(distances, dict):
+        return distances.get(ma_id, {})
     
     # Preprocess the distances into a dictionary for faster lookups
     distance_dict = {}

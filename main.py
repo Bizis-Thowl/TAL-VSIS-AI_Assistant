@@ -23,7 +23,7 @@ from data_processing.features_retrieval.retrieve_ids import (
     get_free_ma_ids,
 )
 from optimize.optimize import Optimizer
-from learning.model import AbnormalityModel
+from learning.model import AbnormalityModel, explainer_path
 from learning.LearningHandler import LearningHandler
 from utils.assignment_alternatives import collect_alternatives
 from utils.send_update import send_update
@@ -213,8 +213,8 @@ def main():
                 print(f"learner_data: {learner_data}")
                 if include_abnormality:
                     learner_info = learner.predict_and_score(learner_data)
-                    shap_values = learner.get_explanation(learner_data)
-                    if learner_info[0] == 1:  # assignment is abnormal
+                    if learner_info[0] == -1 and os.path.exists(explainer_path):
+                        shap_values = learner.get_explanation(learner_data)
                         add_abnormality_comment(
                             recommendation_ids[i],
                             shap_values,

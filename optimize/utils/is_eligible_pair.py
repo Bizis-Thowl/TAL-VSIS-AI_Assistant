@@ -4,12 +4,12 @@ from typing import Any
 from optimize.utils.has_required_qualifications import has_required_qualifications
 
 
-def is_eligible_pair(employee: Any, client: Any) -> bool:
+def is_eligible_pair(employee: Any, client: Any, travel_times=None) -> bool:
     blacklist_ids = {elem["id"] for elem in client["ma_blacklist"]}
     if employee["id"] in blacklist_ids:
         return False
 
-    time_to_school = json.loads(employee["timeToSchool"])
+    time_to_school = travel_times if travel_times is not None else json.loads(employee["timeToSchool"])
     if client["school"] not in time_to_school:
         return False
 

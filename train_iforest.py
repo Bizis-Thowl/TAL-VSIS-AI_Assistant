@@ -1,5 +1,19 @@
 import logging
 import pandas as pd
+import sys
+
+# Offline training avoids all API retrieval and optional SHAP work.
+if __name__ == "__main__" and "--cached-data" in sys.argv:
+    from config import training_features
+    from learning.model import AbnormalityModel
+    dataset = pd.read_csv("data/final_dataset.csv")
+    features = dataset[training_features].dropna()
+    if features.empty:
+        raise ValueError("No complete training rows in data/final_dataset.csv")
+    AbnormalityModel(use_cache=False).train(features, create_explainer=False)
+    print(f"Trained iForest on {len(features)} cached planner assignments.")
+    sys.exit(0)
+
 import shap
 
 from datetime import datetime, timedelta

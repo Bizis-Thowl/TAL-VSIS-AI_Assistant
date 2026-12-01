@@ -1,28 +1,26 @@
 import numpy as np
 import json
 
+def _stats(values):
+    return (float(np.mean(values)), float(np.std(values))) if len(values) else (0, 1)
+
+
 def compute_availability_gap_stats(employees, clients):
-    """Compute mean and standard deviation of availability gaps."""
-    availability_gaps = []
-    for i, employee in employees.iterrows():
-        for j, client in clients.iterrows():
-            availability_gap = (
-                employee["available_until"] - client["available_until"]
-            ).days
-            availability_gaps.append(availability_gap)
-    return np.mean(availability_gaps), (np.std(availability_gaps) if availability_gaps else (0, 1))
+    # Variance of all pairwise differences: Var(E-C) = Var(E) + Var(C).
+    if employees.empty or clients.empty:
+        return 0, 1
+    employee_days = employees["available_until"].to_numpy(dtype="datetime64[D]").astype(float)
+    client_days = clients["available_until"].to_numpy(dtype="datetime64[D]").astype(float)
+    return float(employee_days.mean() - client_days.mean()), float(np.sqrt(employee_days.var() + client_days.var()))
+
 
 def compute_travel_time_stats(employees, clients):
-    """Compute mean and standard deviation of travel times for standardization."""
+    schools = clients["school"].tolist()
     travel_times = []
-    for i, employee in employees.iterrows():
-        for j, client in clients.iterrows():
-            client_school = client["school"]
-            time_to_school = json.loads(employee["timeToSchool"]).get(
-                client_school, 0
-            )
-            travel_times.append(time_to_school)
-    return np.mean(travel_times), np.std(travel_times) if travel_times else (0, 1)
+    for encoded in employees["timeToSchool"]:
+        distances = json.loads(encoded) if isinstance(encoded, str) else encoded
+        travel_times.extend(distances.get(school, 0) for school in schools)
+    return _stats(travel_times)
 
 
 def compute_short_term_client_experience_stats(employees):
@@ -31,7 +29,6 @@ def compute_short_term_client_experience_stats(employees):
     for i, ma in employees.iterrows():
         short_term_client_experience_scores.extend(ma["short_term_cl_experience"].values())
     
-    print(f"Short term client experience scores: {short_term_client_experience_scores}")
     return (np.mean(short_term_client_experience_scores), (
         np.std(short_term_client_experience_scores))) if short_term_client_experience_scores else (0, 1)
     
@@ -52,18 +49,12 @@ def compute_school_experience_stats(employees):
         np.std(school_experience_scores))) if school_experience_scores else (0, 1)
 
 def compute_time_window_stats(employees, clients):
-    """Compute mean and standard deviation of time window differences."""
-    time_diffs = []
-    for i, employee in employees.iterrows():
-        for j, client in clients.iterrows():
-            client_time_window = client["timeWindow"]
-            if client_time_window:
-                client_time_end = client_time_window[1]
-                time_diff = employee["availability"][1] - client_time_end
-                time_diffs.append(time_diff)
-    return np.mean(time_diffs), np.std(time_diffs) if time_diffs else (0, 1)
+    employee_ends = [availability[1] for availability in employees["availability"]]
+    client_ends = [window[1] for window in clients["timeWindow"] if window is not None]
+    if not employee_ends or not client_ends:
+        return 0, 1
+    return float(np.mean(employee_ends) - np.mean(client_ends)), float(np.sqrt(np.var(employee_ends) + np.var(client_ends)))
+
 
 def compute_priority_stats(clients):
-    """Compute mean and standard deviation of client priority values."""
-    priorities = [client["priority"] for _, client in clients.iterrows()]
-    return np.mean(priorities), np.std(priorities) if priorities else (0, 1)
+    return _stats(clients["priority"].tolist())

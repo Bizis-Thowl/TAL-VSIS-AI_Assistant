@@ -27,7 +27,12 @@ class DataProcessor:
         self.clients = clients
 
         self.prio_assignments = prio_assignments
-        self.distances = distances
+        # Reused for every day and variant, rather than scanning all distances per MA.
+        self.distances = {}
+        for distance in distances:
+            ma_id = distance["mitarbeiterin"]["id"]
+            school_id = global_schools_mapping.get(distance["schule"]["id"])
+            self.distances.setdefault(ma_id, {}).setdefault(school_id, distance)
         self.experience_log = experience_log
         self.global_schools_mapping = global_schools_mapping
 

@@ -5,6 +5,7 @@ from learning.model import AbnormalityModel
 from utils.base_availability import base_availability
 from datetime import datetime
 import json
+from config import training_features
 
 class LearningHandler:
     
@@ -57,7 +58,7 @@ class LearningHandler:
             "school_experience": school_experience,
             "short_term_cl_experience": short_term_cl_experience,
             "priority": priority,
-            "ma_availability": emp["availability"] == base_availability,
+            "ma_availability": emp["availability"][1] > client["timeWindow"][1] if client["timeWindow"] is not None else False,
             "mobility": emp["hasCar"],
             "geschlecht_relevant": client["requiredSex"] != None,
             "qualifications_met": qualifications_met,
@@ -66,4 +67,4 @@ class LearningHandler:
         
         print("combined_data: ", combined_data)
         
-        return [list(combined_data.values())]
+        return [[combined_data[name] for name in training_features]]

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from datetime import datetime, timedelta
+from utils.atomic_json import atomic_write_json
 
 HUMAN_BASELINE_VARIANT = "human-baseline"
 
@@ -74,16 +76,41 @@ def load_existing_run_state(output_dir: str) -> dict:
 
 
 def save_run_state(output_dir: str, state: dict) -> None:
-    os.makedirs(output_dir, exist_ok=True)
-    state_path = run_state_path(output_dir)
-    tmp_path = f"{state_path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-    os.replace(tmp_path, state_path)
+    atomic_write_json(run_state_path(output_dir), state)
 
 
 def is_variant_date_done(state: dict, date_str: str, weight_name: str) -> bool:
     return variant_date_key(date_str, weight_name) in state.get("completed", [])
+
+
+def reconcile_run_state(output_dir: str, state: dict, weight_names: list[str]) -> dict:
+    """Recover completion markers if a CSV was saved before a checkpoint failed."""
+    import pandas as pd
+
+    saved = set()
+    clients_by_day = {}
+    groups = []
+    for name in weight_names:
+        path = Path(output_dir) / f"client_day_log_{state['run_id']}_{name}.csv"
+        if not path.exists():
+            continue
+        frame = pd.read_csv(path)
+        if frame.duplicated(["date", "client_id"]).any():
+            raise ValueError(f"Duplicate client-day rows in {path}; refusing unsafe resume.")
+        for date, rows in frame.groupby("date"):
+            clients = set(rows["client_id"])
+            clients_by_day.setdefault(date, set()).update(clients)
+            groups.append((date, name, clients))
+    for date, name, clients in groups:
+        if clients != clients_by_day[date]:
+            raise ValueError(f"Incomplete CSV client panel for {date}:{name}; refusing unsafe resume.")
+        saved.add(variant_date_key(date, name))
+    # Preserve markers belonging to other variants, such as human-baseline.
+    unrelated = {key for key in state.get("completed", [])
+                 if key.split(":", 1)[1] not in weight_names}
+    state["completed"] = sorted(saved | unrelated)
+    save_run_state(output_dir, state)
+    return state
 
 
 def append_log_rows(

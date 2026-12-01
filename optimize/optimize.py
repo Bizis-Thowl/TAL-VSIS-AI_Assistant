@@ -2,15 +2,18 @@ import cpmpy as cp
 import pandas as pd
 import json
 from optimize.utils.is_eligible_pair import is_eligible_pair
-from optimize.SoftConstraintHandler import SoftConstrainedHandler
+from optimize.SoftConstraintHandler import SoftConstrainedHandler, scaling_factor
 import logging
 from utils.append_to_json_file import append_to_json_file
 from utils.add_comment import add_ai_comment, add_employee_comment, add_customer_comment
 import uuid
+from time import perf_counter
+from ortools.graph.python import min_cost_flow
+from cpmpy.solvers.solver_interface import SolverStatus, ExitStatus
 from typing import Dict
 from datetime import datetime
 from utils.base_availability import base_availability
-from config import solver_time_limit_seconds
+from config import solver_time_limit_seconds, solver_num_workers, include_abnormality
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +29,11 @@ class Optimizer:
         # Model instance
         self.model = cp.Model()
         self.abnormality_model = abnormality_model
-        self.employees = employees
-        self.clients = clients
+        self.employees = employees.reset_index(drop=True)
+        self.clients = clients.reset_index(drop=True)
+        self._employees = self.employees.to_dict("records")
+        self._clients = self.clients.to_dict("records")
+        self._travel_times = [json.loads(emp["timeToSchool"]) for emp in self._employees]
         self.soft_constrained_handler = None
 
     def create_model(self, weights=None):
@@ -35,17 +41,21 @@ class Optimizer:
         self.learner_dataset = {}
 
         # Create decision variables and filter based on eligibility
-        for i, emp in self.employees.iterrows():
-            for j, client in self.clients.iterrows():
-                if is_eligible_pair(emp, client):
+        employee_vars = [[] for _ in self._employees]
+        client_vars = [[] for _ in self._clients]
+        needs_features = include_abnormality and (weights is None or weights.get("abnormality", 0))
+        for i, emp in enumerate(self._employees):
+            for j, client in enumerate(self._clients):
+                if is_eligible_pair(emp, client, self._travel_times[i]):
                     # Define a binary variable for this assignment
                     self.assignments[(i, j)] = cp.boolvar(name=f"assign_E{i}_C{j}")
                     self.assignments[(i, j)].set_description(
                         f"E{i} is assigned to C{j}"
                     )
-                    self.learner_dataset[(i, j)] = self.process_employee_client_pair(
-                        i, j
-                    )
+                    employee_vars[i].append(self.assignments[(i, j)])
+                    client_vars[j].append(self.assignments[(i, j)])
+                    if needs_features:
+                        self.learner_dataset[(i, j)] = self.process_employee_client_pair(i, j)
 
         # print("learner_dataset: ", self.learner_dataset)
 
@@ -60,11 +70,7 @@ class Optimizer:
             self.model += [
                 self.unassigned_clients[j]
                 == 1
-                - sum(
-                    self.assignments[(i, j)]
-                    for i in range(len(self.employees))
-                    if (i, j) in self.assignments
-                )
+                - sum(client_vars[j])
             ]
 
         soft_constrained_handler = SoftConstrainedHandler(
@@ -84,35 +90,31 @@ class Optimizer:
         # Each employee can only be assigned to one client
         for i in range(len(self.employees)):
             self.model += [
-                sum(
-                    self.assignments[(i, j)]
-                    for j in range(len(self.clients))
-                    if (i, j) in self.assignments
-                )
+                sum(employee_vars[i])
                 <= 1
             ]
 
-        # Each client can only be assigned to one employee
-        for j in range(len(self.clients)):
-            self.model += [
-                sum(
-                    self.assignments[(i, j)]
-                    for i in range(len(self.employees))
-                    if (i, j) in self.assignments
-                )
-                <= 1
-            ]
+        # Client exclusivity already follows from its binary unassigned equation.
+        self._assignment_constraints = tuple(self.model.constraints)
+        self._assignment_objective = self.model.objective_
 
-    def solve_model(self, min_objective_value=None):
+    def solve_model(self, min_objective_value=None, backend="cp-sat"):
+        if backend == "min-cost-flow":
+            if min_objective_value is not None:
+                raise ValueError("Objective bounds require the cp-sat backend.")
+            return self._solve_assignment_flow()
+        if backend != "cp-sat":
+            raise ValueError(f"Unknown optimization backend: {backend}")
         print(f"min objective: {min_objective_value}")
         if min_objective_value != None:
             # self.model = cp.Model(self.model.constraints)
             # print(f"objective value: {self.model.objective_value()}")
             # print(f"objective: {self.model.objective_}")
             self.model += self.model.objective_ > min_objective_value
-        if self.model.solve(solver="ortools", time_limit=solver_time_limit_seconds):
-            logger.info("Optimal solution found!")
-            print("Optimal solution found!")
+        if self.model.solve(solver="ortools", time_limit=solver_time_limit_seconds,
+                            num_search_workers=solver_num_workers):
+            logger.info("Solution found: %s", self.model.status())
+            print(f"Solution found: {self.model.status()}")
             try:
                 print(f"new min objective value try: {self.model.objective_value()}")
             except:
@@ -126,6 +128,58 @@ class Optimizer:
         except Exception as e:
             print(f"Error: {e}")
             return self.model.objective_
+
+    def _solve_assignment_flow(self):
+        """Exact integer-cost solver for the unmodified one-to-one model.
+
+        One unit of flow per client either follows an eligible employee edge
+        or a direct unassigned edge. Capacities enforce the same hard constraints.
+        """
+        if (len(self.model.constraints) != len(self._assignment_constraints)
+                or any(current is not original for current, original in
+                       zip(self.model.constraints, self._assignment_constraints))
+                or self.model.objective_ is not self._assignment_objective):
+            raise ValueError("Modified constraints/objectives require the cp-sat backend.")
+        started = perf_counter()
+        flow = min_cost_flow.SimpleMinCostFlow()
+        employee_count, client_count = len(self.employees), len(self.clients)
+        source = employee_count + client_count
+        sink = source + 1
+        for i in range(employee_count):
+            flow.add_arc_with_capacity_and_unit_cost(source, i, 1, 0)
+        pair_arcs = {}
+        for pair, cost in self.soft_constrained_handler.assignment_costs.items():
+            if int(cost) != cost:
+                raise ValueError("Minimum-cost flow requires integer weighted costs.")
+            i, j = pair
+            pair_arcs[pair] = flow.add_arc_with_capacity_and_unit_cost(
+                i, employee_count + j, 1, int(cost))
+        unassigned_cost = self.soft_constrained_handler.weights["unassigned"] * scaling_factor
+        if int(unassigned_cost) != unassigned_cost:
+            raise ValueError("Minimum-cost flow requires integer weighted costs.")
+        unassigned_arcs = []
+        for j in range(client_count):
+            node = employee_count + j
+            unassigned_arcs.append(flow.add_arc_with_capacity_and_unit_cost(
+                source, node, 1, int(unassigned_cost)))
+            flow.add_arc_with_capacity_and_unit_cost(node, sink, 1, 0)
+        flow.set_node_supply(source, client_count)
+        flow.set_node_supply(sink, -client_count)
+        status = flow.solve()
+        if status != flow.OPTIMAL:
+            raise RuntimeError(f"Minimum-cost flow failed: {status}")
+        # Populate the same CPMpy variables read by assignment and fairness logging.
+        for pair, variable in self.assignments.items():
+            variable._value = bool(flow.flow(pair_arcs[pair]))
+        for j, variable in enumerate(self.unassigned_clients):
+            variable._value = bool(flow.flow(unassigned_arcs[j]))
+        objective = int(flow.optimal_cost())
+        self.solution_backend = "min-cost-flow"
+        self.model.cpm_status = SolverStatus("min-cost-flow")
+        self.model.cpm_status.exitstatus = ExitStatus.OPTIMAL
+        self.model.cpm_status.runtime = perf_counter() - started
+        print(f"Solution found: {self.model.status()} (min-cost-flow)")
+        return objective
 
     def get_solution_assignments(self):
         assigned_pairs = []
@@ -228,8 +282,8 @@ class Optimizer:
             emp_idx: Index of the employee in the employees DataFrame
             client_idx: Index of the client in the clients DataFrame
         """
-        emp = self.employees.iloc[emp_idx]
-        client = self.clients.iloc[client_idx]
+        emp = self._employees[emp_idx]
+        client = self._clients[client_idx]
 
         # convert emp["available_until"] to a human readable format, such as 01.01.2025
         available_until_ma = (
@@ -242,10 +296,6 @@ class Optimizer:
             if client["available_until"] is not None
             else "unbekannt"
         )
-        add_employee_comment(emp["id"], f"Mitarbeiter frei bis: {available_until_ma}")
-        add_customer_comment(
-            client["id"], f"Klient zu vertreten bis: {available_until_client}"
-        )
 
         if available_until_ma is not None and available_until_client is not None:
             availability_gap = (available_until_ma - available_until_client)
@@ -253,12 +303,12 @@ class Optimizer:
             availability_gap = None
 
         return {
-            "timeToSchool": json.loads(emp["timeToSchool"]).get(client["school"]),
+            "timeToSchool": self._travel_times[emp_idx].get(client["school"]),
             "cl_experience": emp["cl_experience"].get(client["id"], 0),
             "short_term_cl_experience": emp["short_term_cl_experience"].get(client["id"], 0),
             "school_experience": emp["school_experience"].get(client["school"], 0),
             "priority": client["priority"],
-            "ma_availability": emp["availability"] == base_availability,
+            "ma_availability": emp["availability"][1] > client["timeWindow"][1] if client["timeWindow"] is not None else False,
             "mobility": emp["hasCar"],
             "geschlecht_relevant": client["requiredSex"] != None,
             "qualifications_met": all(

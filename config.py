@@ -5,7 +5,16 @@ base_url_ai = "https://{system_spec}.evabrain.de/webservice-2/"
 
 log_store = "store"
 
-include_abnormality = False
+include_abnormality = True
+
+# Each simulation variant already runs concurrently; avoid nested solver threads.
+solver_num_workers = 1
+
+# Training/evaluation overlap is intentional for this pattern-learning experiment.
+simulation_start_date = "2026-03-03"
+simulation_end_date = "2026-05-29"
+simulation_output_dir = "data/analysis_iforest_client_day_logs_optimal"
+simulation_solver_backend = "min-cost-flow"  # Exact solver for the one-to-one assignment model.
 
 # Max seconds per OR-Tools solve; prevents hung optimization runs
 solver_time_limit_seconds = 180

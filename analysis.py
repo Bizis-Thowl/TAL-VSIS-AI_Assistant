@@ -10,6 +10,10 @@ from config import (
     base_url_missy,
     base_url_ai,
     solver_time_limit_seconds,
+    simulation_start_date,
+    simulation_end_date,
+    simulation_output_dir,
+    simulation_solver_backend,
 )
 from fetching.missy_fetching import (
     get_distances,
@@ -21,6 +25,10 @@ from fetching.missy_fetching import (
 
 from data_processing.data_processor import DataProcessor
 from optimize.optimize import Optimizer
+from learning.model import AbnormalityModel, model_path
+from utils.atomic_json import atomic_write_json
+from analysis.log_run_shared import reconcile_run_state
+from sklearn.utils.validation import check_is_fitted
 
 from analysis.client_day_logging import build_client_day_log_rows, rows_to_dataframe
 from analysis.experience_simulation import (
@@ -32,7 +40,6 @@ from analysis.experience_simulation import (
 load_dotenv(override=True)
 
 request_specs = os.getenv("REQUEST_INFO")
-print(request_specs)
 request_specs = json.loads(request_specs)
 
 request_info = [
@@ -150,12 +157,7 @@ def _load_or_create_run_state(output_dir: str, start_date: str, end_date: str) -
 
 
 def _save_run_state(output_dir: str, state: dict) -> None:
-    os.makedirs(output_dir, exist_ok=True)
-    state_path = _run_state_path(output_dir)
-    tmp_path = f"{state_path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-    os.replace(tmp_path, state_path)
+    atomic_write_json(_run_state_path(output_dir), state)
 
 
 def _is_variant_date_done(state: dict, date_str: str, weight_name: str) -> bool:
@@ -246,11 +248,18 @@ weights_list = {
 }
 
 
+for variant_weights in weights_list.values():
+    variant_weights["abnormality"] = 0
+weights_list["default-iforest"] = {**weights_list["default"], "abnormality": 200}
+weights_list["iforest-high"] = {**weights_list["default"], "abnormality": 1000}
+simulation_iforest = None
+
+
 def _run_weight_variant(weight_name, weights, mas_df, clients_df, date_str):
     print(f"Running weight variant: {weight_name} | date: {date_str}")
-    optimizer = Optimizer(mas_df, clients_df)
+    optimizer = Optimizer(mas_df, clients_df, abnormality_model=simulation_iforest)
     optimizer.create_model(weights=weights)
-    if optimizer.solve_model() is None:
+    if optimizer.solve_model(backend=simulation_solver_backend) is None:
         print(
             f"No solution for '{weight_name}' on {date_str} "
             f"(infeasible or timed out after {solver_time_limit_seconds}s)"
@@ -268,12 +277,21 @@ def _run_weight_variant(weight_name, weights, mas_df, clients_df, date_str):
 
 
 def main():
-    log_output_dir = "data/analysis_client_day_logs"
-    start_date = "2026-03-03"
-    end_date = "2026-05-29"
+    global simulation_iforest
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            "No trained iForest. Run python train_iforest.py --cached-data first "
+            "to train on cached planner assignments."
+        )
+    simulation_iforest = AbnormalityModel()
+    check_is_fitted(simulation_iforest.model)
+    log_output_dir = simulation_output_dir
+    start_date = simulation_start_date
+    end_date = simulation_end_date
     run_state = _load_or_create_run_state(log_output_dir, start_date, end_date)
     run_id = run_state["run_id"]
     weight_names = list(weights_list.keys())
+    run_state = reconcile_run_state(log_output_dir, run_state, weight_names)
     variant_experience_logs = initialize_variant_experience_logs(
         log_output_dir,
         run_id,
@@ -440,14 +458,13 @@ def main():
                     _variant_date_key(date_str, weight_name)
                 )
                 _save_run_state(log_output_dir, run_state)
-                save_variant_experience_logs(
-                    log_output_dir, run_id, variant_experience_logs
-                )
                 print(
                     f"Saved {len(day_log_rows)} rows for "
                     f"'{weight_name}' on {date_str} "
                     f"({len(assigned_pairs)} assignments added to experience log)"
                 )
+        # Save the large history once per day. CSVs restore it after interruption.
+        save_variant_experience_logs(log_output_dir, run_id, variant_experience_logs)
 
     print(f"Run {run_id} complete. Logs in {log_output_dir}")
 

@@ -10,7 +10,6 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 import pandas as pd
 from datetime import datetime
-import shap
 model_path = "models/isolation_forst.pkl"
 explainer_path = "models/explainer.pkl"
 
@@ -45,13 +44,10 @@ class AbnormalityModel:
                 self.model = load(f)
         else:
             self.model = IsolationForest(**default_params)
-        if use_cache and os.path.exists(explainer_path):
-            with open(explainer_path, "rb") as f:
-                self.explainer = load(f)
-        else:
-            self.explainer = None
+        # Explanations are optional and expensive; load them only on demand.
+        self.explainer = None
 
-    def train(self, X: np.ndarray) -> None:
+    def train(self, X: np.ndarray, create_explainer: bool = True) -> None:
         """
         Train the model on the input data.
 
@@ -59,11 +55,16 @@ class AbnormalityModel:
             X: Input features (no labels needed for unsupervised learning)
         """
         self.model.fit(X)
-        self.explainer = shap.KernelExplainer(self.model.predict, X)
+        os.makedirs(os.path.dirname(model_path), exist_ok=True)
         with open(model_path, "wb") as f:
             dump(self.model, f, protocol=5)
-        with open(explainer_path, "wb") as f:
-            dump(self.explainer, f, protocol=5)
+        if os.path.exists(explainer_path):
+            os.remove(explainer_path)  # An old explainer belongs to the old model.
+        if create_explainer:
+            import shap
+            self.explainer = shap.KernelExplainer(self.model.predict, X)
+            with open(explainer_path, "wb") as f:
+                dump(self.explainer, f, protocol=5)
         
 
     def predict(self, X: np.ndarray) -> np.ndarray:
@@ -89,6 +90,8 @@ class AbnormalityModel:
         Returns:
             Array of anomaly scores
         """
+        if hasattr(self.model, "feature_names_in_") and not isinstance(X, pd.DataFrame):
+            X = pd.DataFrame(X, columns=self.model.feature_names_in_)
         return self.model.score_samples(X)
 
     def evaluate(
@@ -161,6 +164,7 @@ class AbnormalityModel:
                 "mobility",
                 "geschlecht_relevant",
                 "qualifications_met",
+                "availability_gap",
             ],
         )
         df["anomaly"] = self.predict(X)
@@ -194,6 +198,11 @@ class AbnormalityModel:
         g.savefig(f"models/isolation_forest_visualization_{timestamp}.png")
 
     def get_explanation(self, X: np.ndarray) -> str:
+        if self.explainer is None:
+            if not os.path.exists(explainer_path):
+                raise RuntimeError("Train with create_explainer=True to enable SHAP explanations.")
+            with open(explainer_path, "rb") as f:
+                self.explainer = load(f)
         print(f"X: {X}")
         # Convert input to numpy array if it's a list
         if isinstance(X, list):

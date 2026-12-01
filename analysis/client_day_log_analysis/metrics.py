@@ -130,6 +130,8 @@ def build_variant_comparison(client_variant: pd.DataFrame) -> pd.DataFrame:
 
     if "default" in wide.columns and "baseline" in wide.columns:
         wide["delta_default_vs_baseline"] = wide["default"] - wide["baseline"]
+    if "default-iforest" in wide.columns and "default" in wide.columns:
+        wide["delta_iforest_vs_default"] = wide["default-iforest"] - wide["default"]
     if "no-dist" in wide.columns and "default" in wide.columns:
         wide["delta_no_distance_vs_default"] = wide["no-dist"] - wide["default"]
     if "no-exp" in wide.columns and "default" in wide.columns:

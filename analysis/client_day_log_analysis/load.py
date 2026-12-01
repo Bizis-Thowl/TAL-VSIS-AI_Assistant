@@ -10,6 +10,8 @@ PREFERRED_VARIANT_ORDER = (
     "human-baseline",
     "baseline",
     "default",
+    "default-iforest",
+    "iforest-high",
     "default-low-exp",
     "default-high-dist",
     "no-dist",
